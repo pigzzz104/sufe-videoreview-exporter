@@ -169,3 +169,9 @@ Tampermonkey / 脚本猫 / Violentmonkey 会自动拦截并弹出安装页面，
 
 **5. 为什么下载列表里只有「屏幕画面」和「教师画面」？**
 - 脚本遵循学校平台在 `coursePublicSectionsList` 中设置的公开机位范围，与网页播放器保持一致。
+
+---
+
+## 其他上财校园工具
+
+- **[SUFE 选课与余量监控助手（sufe-course-helper-js）](https://github.com/pigzzz104/sufe-course-helper-js)**：上海财经大学 EAMS 教务系统选课与余量监控油猴脚本，支持智能捡漏、高频提交与频控自动退避。
