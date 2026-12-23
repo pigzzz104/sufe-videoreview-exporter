@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上财空中课堂导出助手
 // @namespace    https://github.com/pigzzz104/sufe-videoreview-exporter
-// @version      3.2.0
-// @description  上财新旧版空中课堂回放页极简导出工具（本研通用）：转写稿、平台提纲概述、字幕、MP4与零FFmpeg纯浏览器纯音频/音画合流
+// @version      3.3.0
+// @description  上财全版本空中课堂回放页极简导出工具（本研/新旧三代通用）：转写稿、平台提纲概述、字幕、MP4与零FFmpeg纯浏览器纯音频/音画合流
 // @author       pigzzz104
 // @license      MIT
 // @homepageURL  https://github.com/pigzzz104/sufe-videoreview-exporter
@@ -11,6 +11,7 @@
 // @updateURL    https://raw.githubusercontent.com/pigzzz104/sufe-videoreview-exporter/main/sufe-videoreview-exporter.user.js
 // @match        https://dm.sufe.edu.cn/learn/videoreview/*
 // @match        https://courses.sufe.edu.cn/jy-application-resourcemanage-ui*
+// @match        https://courses.sufe.edu.cn/jy-application-vod-he-ui*
 // @icon         https://dm.sufe.edu.cn/favicon.ico
 // @connect      dm.sufe.edu.cn
 // @connect      courses.sufe.edu.cn
@@ -24,7 +25,9 @@
   "use strict";
 
   const PLATFORM = location.hostname === "courses.sufe.edu.cn" ? "legacy" : "new";
+  const LEGACY_APP = location.pathname.startsWith("/jy-application-vod-he-ui") ? "vod-he" : "resourcemanage";
   const LEGACY_API = "/jy-application-resourcemanage/v1";
+  const LEGACY_VOD_HE_API = "/jy-application-vod-he/v1";
   const LEGACY_VIEW_NAMES = {
     1: "教师1",
     2: "教师2",
@@ -37,7 +40,11 @@
   const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
   function isSupportedRoute() {
-    if (PLATFORM === "legacy") return /^#\/play-center\b/.test(location.hash || "");
+    if (PLATFORM === "legacy") {
+      const h = location.hash || "";
+      if (LEGACY_APP === "vod-he") return /^#\/(video-detail|vod-detail|application-play|videoShare)\b/.test(h);
+      return /^#\/(play-center|play-video|video-detail|vod-share)\b/.test(h);
+    }
     return /\/learn\/videoreview\/[^/?#]+/.test(location.pathname);
   }
 
@@ -186,7 +193,10 @@
     } catch (_) {}
     const authHeaders = {};
     if (sameOrigin && PLATFORM === "legacy" && kind !== "media") {
-      const token = sessionStorage.getItem("jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN") || "";
+      const token =
+        sessionStorage.getItem("jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN") ||
+        sessionStorage.getItem("jy-application-vod-he-ui_STORAGE_KEY_JWT_TOKEN") ||
+        "";
       if (token) authHeaders.token = token;
     }
     const reqInit = {
@@ -926,7 +936,9 @@
 
   function getLegacyRouteQuery() {
     const q = document.querySelector("#app")?.__vue_app__?.config?.globalProperties?.$route?.query || {};
-    let teclId = String(q.teclId || "");
+    const hashParams = new URLSearchParams((location.hash || "").split("?")[1] || "");
+    let teclId = String(q.teclId || q.id || hashParams.get("teclId") || hashParams.get("id") || "").trim();
+    const courId = String(q.courId || q.courseId || hashParams.get("courId") || hashParams.get("courseId") || "").trim();
     if (!teclId) {
       const entries = performance.getEntriesByType("resource");
       for (let i = entries.length - 1; i >= 0; i--) {
@@ -940,6 +952,7 @@
     }
     return {
       teclId,
+      courId,
       teclCode: String(q.teclCode || ""),
       subjId: String(q.subjId || ""),
     };
@@ -1102,6 +1115,29 @@
           text: String(m.res || "").trim(),
         }))
         .sort((a, b) => a._in - b._in);
+    }
+
+    if (!segments.length) {
+      for (const fallbackUrl of [
+        `${LEGACY_API}/course_vod_subtitle_with_keyword?courseId=${cid}`,
+        `${LEGACY_VOD_HE_API}/course_vod_subtitle?courseId=${cid}`,
+      ]) {
+        try {
+          const fb = await apiFetch(fallbackUrl);
+          const list = fb?.data?.courseTransferEsDtoList || (Array.isArray(fb?.data) ? fb.data : []);
+          if (Array.isArray(list) && list.length) {
+            segments = list
+              .filter((m) => (m?.res || m?.text || "").trim())
+              .map((m) => ({
+                _in: Math.max(0, Number(m.bg ?? m.startTime) || 0) * 1e4,
+                _out: Math.max(Number(m.bg ?? m.startTime) || 0, Number(m.ed ?? m.endTime ?? m.bg ?? m.startTime) || 0) * 1e4,
+                text: String(m.res || m.text || "").trim(),
+              }))
+              .sort((a, b) => a._in - b._in);
+            if (segments.length) break;
+          }
+        } catch (_) {}
+      }
     }
 
     const vtt = buildVttFromSegments(segments);
@@ -1384,10 +1420,17 @@
         const byUrl = state.sessions.find((s) => s.videos.some((v) => v.url && src.split("?")[0] === v.url.split("?")[0]));
         if (byUrl) return byUrl;
       }
-      const selText = (document.querySelector(".list-item.selected")?.innerText || "").replace(/\s+/g, " ");
+      const selText = (
+        document.querySelector(".list-item.selected, .vod-he-app-detail-top-header, .play-header")?.innerText || ""
+      ).replace(/\s+/g, " ");
       const dtMatch = selText.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/);
       if (dtMatch) {
         const hit = state.sessions.find((s) => (s.courBeginTime || "").startsWith(dtMatch[1]));
+        if (hit) return hit;
+      }
+      const routeCourId = getLegacyRouteQuery().courId;
+      if (routeCourId) {
+        const hit = state.sessions.find((s) => s.courseId === routeCourId);
         if (hit) return hit;
       }
       if (state.lastPlayCourId) {
@@ -3157,7 +3200,7 @@
 
     const mountTarget =
       PLATFORM === "legacy"
-        ? document.querySelector("header .header-right")
+        ? document.querySelector("header .header-right, .play-header .right-wrapper, .vod-he-app-detail-top-header .right")
         : document.querySelector(".classroom_feedback");
     const iconSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/></svg>`;
 

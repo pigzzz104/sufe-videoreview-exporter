@@ -1,17 +1,18 @@
 # 上财空中课堂导出助手使用指南
 
-配套脚本：[sufe-videoreview-exporter.user.js](./sufe-videoreview-exporter.user.js)（**本研通用**，同时支持新版 `dm.sufe.edu.cn` 与旧版研究生直点播 `courses.sufe.edu.cn`）
+配套脚本：[sufe-videoreview-exporter.user.js](./sufe-videoreview-exporter.user.js)（**本研通用**，同时支持新版 `dm.sufe.edu.cn` 与旧版全系列 `courses.sufe.edu.cn` 播放器）
 
-> 装好脚本加载器后，可直接点击 **[一键安装脚本（v3.2.0）](https://raw.githubusercontent.com/pigzzz104/sufe-videoreview-exporter/main/sufe-videoreview-exporter.user.js)**，浏览器会自动弹出安装确认框；如果校园网打不开 GitHub Raw，按下方第三步复制粘贴安装即可。
+> 装好脚本加载器后，可直接点击 **[一键安装脚本（v3.3.0）](https://raw.githubusercontent.com/pigzzz104/sufe-videoreview-exporter/main/sufe-videoreview-exporter.user.js)**，浏览器会自动弹出安装确认框；如果校园网打不开 GitHub Raw，按下方第三步复制粘贴安装即可。
 
-本工具用于在浏览器内一键导出上财新旧版空中课堂的**单节或全学期文字转写稿、平台 AI 提纲与概述、字幕（SRT / VTT）、原画视频（MP4）以及纯音频（M4A）**。即使电脑上没有安装 FFmpeg，也可以直接在浏览器里无损提取纯音频，或在 Chrome / Edge 中直接将无声机位（如新版「教师画面」、旧版「PPT」画面）与主音源无损合流成有声版 MP4。
+本工具用于在浏览器内一键导出上财新旧三代空中课堂的**单节或全学期文字转写稿、平台 AI 提纲与概述、字幕（SRT / VTT）、原画视频（MP4）以及纯音频（M4A）**。即使电脑上没有安装 FFmpeg，也可以直接在浏览器里无损提取纯音频，或在 Chrome / Edge 中直接将无声机位（如新版「教师画面」、旧版「PPT」画面）与主音源无损合流成有声版 MP4。
 
-### 支持平台
+### 支持平台（新旧三代全覆盖）
 
-| 平台入口 | 对应域名与回放页地址 | 适用范围 |
+| 平台版本 | 对应回放页地址 | 适用范围 |
 | :--- | :--- | :--- |
-| **新版空中课堂（本科课程点播）** | `https://dm.sufe.edu.cn/learn/videoreview/...` | 本学期本科录播课程 |
-| **旧版空中课堂（研究生课程直点播）** | `https://courses.sufe.edu.cn/jy-application-resourcemanage-ui/#/play-center?...` | 研究生课程直点播，以及本科/历史跨学期课程 |
+| **新版空中课堂（本科点播）** | `https://dm.sufe.edu.cn/learn/videoreview/...` | 本学期本科录播课程 |
+| **过渡版 / 0.5 版（资源管理）** | `https://courses.sufe.edu.cn/jy-application-resourcemanage-ui/#/play-center`、`#/play-video`、`#/video-detail`、`#/vod-share` | 研究生直点播，以及本科/历史跨学期课程 |
+| **纯旧版（直点播 1.0）** | `https://courses.sufe.edu.cn/jy-application-vod-he-ui/#/video-detail`、`#/vod-detail`、`#/application-play` | 旧入口/旧书签进入的纯旧版播放器（同样可直接拉取 AI 提纲与转写） |
 
 ## 界面预览
 
@@ -117,8 +118,8 @@ Tampermonkey / 脚本猫 / Violentmonkey 会自动拦截并弹出安装页面，
 
 1. 登录上财空中课堂，打开任意一门课的回放页面：
    - **新版（本科）**：网址形如 `https://dm.sufe.edu.cn/learn/videoreview/...`
-   - **旧版（研究生 / 历史学期）**：从 [上财教学网-空中课堂](https://jiaoxue.sufe.edu.cn/kzkt.htm) 点击「研究生课程直点播」进入，点开课程后网址形如 `https://courses.sufe.edu.cn/jy-application-resourcemanage-ui/#/play-center?...`
-2. 刷新页面后，新版在播放器顶部「课堂反馈」右侧、旧版在顶部右侧「功能引导」旁，会出现一个黑色圆角按钮 **`导出`**（如果页面布局不同，按钮会自动浮在右下角）。
+   - **旧版（研究生 / 历史学期 / 纯旧版直点播）**：从 [上财教学网-空中课堂](https://jiaoxue.sufe.edu.cn/kzkt.htm) 点击「研究生课程直点播」或通过旧入口进入，支持 `courses.sufe.edu.cn/jy-application-resourcemanage-ui`（`#/play-center`、`#/play-video`、`#/video-detail`、`#/vod-share`）与 `courses.sufe.edu.cn/jy-application-vod-he-ui`（`#/video-detail` 等）全部回放页。
+2. 刷新页面后，新版在播放器顶部「课堂反馈」右侧、旧版在顶部右侧「功能引导 / 问题反馈 / 举报」旁，会出现一个黑色圆角按钮 **`导出`**（无顶栏的分享页会自动浮在右下角）。
 3. 点击 **`导出`**，屏幕右侧会滑出导出抽屉，点击抽屉外任意空白处或按 `Esc` 键即可关闭。在旧版播放页切换右侧节次后，再次点击 `导出` 会自动跟随当前播放节次。
 
 ### 场景 1：导出文字转写稿、平台 AI 提纲或字幕
@@ -173,7 +174,7 @@ Tampermonkey / 脚本猫 / Violentmonkey 会自动拦截并弹出安装页面，
 
 **1. 装完脚本后刷新课程页，看不到「导出」按钮？**
 - 90% 的原因是 **Chrome / Edge 没有开启「开发者模式」或扩展详情里的「允许运行用户脚本」**，请回头核对第二步的必做设置，改完后重启或刷新课程页。
-- 确认当前页面处于具体课程的回放播放页：新版网址需以 `https://dm.sufe.edu.cn/learn/videoreview/` 开头，旧版网址需包含 `courses.sufe.edu.cn/jy-application-resourcemanage-ui/#/play-center`（首页和课程列表页不显示按钮）。
+- 确认当前页面处于具体课程的回放播放页：新版网址需以 `https://dm.sufe.edu.cn/learn/videoreview/` 开头，旧版网址需处于 `courses.sufe.edu.cn/jy-application-resourcemanage-ui`（`#/play-center`、`#/play-video`、`#/video-detail`、`#/vod-share`）或 `courses.sufe.edu.cn/jy-application-vod-he-ui`（`#/video-detail`、`#/vod-detail`）的具体播放页（首页和课程列表页不显示按钮）。
 - 点右上角篡改猴图标，确认脚本列表中「上财空中课堂导出助手」右侧开关是开启状态。
 
 **2. 批量导出或批量下载时，浏览器只下了第一个文件就停了？**
