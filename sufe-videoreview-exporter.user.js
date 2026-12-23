@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上财空中课堂导出助手
 // @namespace    https://github.com/pigzzz104/sufe-videoreview-exporter
-// @version      3.1.0
-// @description  上财空中课堂回放页极简导出工具：转写稿、平台提纲概述、字幕、MP4与零FFmpeg纯浏览器纯音频/音画合流
+// @version      3.2.0
+// @description  上财新旧版空中课堂回放页极简导出工具（本研通用）：转写稿、平台提纲概述、字幕、MP4与零FFmpeg纯浏览器纯音频/音画合流
 // @author       pigzzz104
 // @license      MIT
 // @homepageURL  https://github.com/pigzzz104/sufe-videoreview-exporter
@@ -10,7 +10,11 @@
 // @downloadURL  https://raw.githubusercontent.com/pigzzz104/sufe-videoreview-exporter/main/sufe-videoreview-exporter.user.js
 // @updateURL    https://raw.githubusercontent.com/pigzzz104/sufe-videoreview-exporter/main/sufe-videoreview-exporter.user.js
 // @match        https://dm.sufe.edu.cn/learn/videoreview/*
+// @match        https://courses.sufe.edu.cn/jy-application-resourcemanage-ui*
 // @icon         https://dm.sufe.edu.cn/favicon.ico
+// @connect      dm.sufe.edu.cn
+// @connect      courses.sufe.edu.cn
+// @connect      kdvod.sufe.edu.cn
 // @grant        GM_setClipboard
 // @grant        GM_download
 // @run-at       document-idle
@@ -18,6 +22,49 @@
 
 (function () {
   "use strict";
+
+  const PLATFORM = location.hostname === "courses.sufe.edu.cn" ? "legacy" : "new";
+  const LEGACY_API = "/jy-application-resourcemanage/v1";
+  const LEGACY_VIEW_NAMES = {
+    1: "教师1",
+    2: "教师2",
+    3: "学生1",
+    4: "学生2",
+    5: "PPT",
+    6: "电子白板",
+    7: "合成通道",
+  };
+  const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+  function isSupportedRoute() {
+    if (PLATFORM === "legacy") return /^#\/play-center\b/.test(location.hash || "");
+    return /\/learn\/videoreview\/[^/?#]+/.test(location.pathname);
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+    if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+    return `${Math.round(n / 1024)} KB`;
+  }
+
+  function secFetchSite(url) {
+    try {
+      const target = new URL(url, location.origin);
+      if (target.origin === location.origin) return "same-origin";
+      if (target.hostname.endsWith(".sufe.edu.cn")) return "same-site";
+    } catch (_) {}
+    return "cross-site";
+  }
+
+  function safeReferer(url) {
+    try {
+      const target = new URL(url, location.origin);
+      if (target.origin !== location.origin) return `${location.origin}/`;
+    } catch (_) {}
+    return `${location.origin}${location.pathname}${location.search}`;
+  }
 
   const IDS = {
     style: "sufe-exp-style",
@@ -133,14 +180,23 @@
 
   async function humanFetch(url, options = {}, kind = "json") {
     const { headers: extraHeaders = {}, signal, ...rest } = options;
+    let sameOrigin = true;
+    try {
+      sameOrigin = new URL(url, location.origin).origin === location.origin;
+    } catch (_) {}
+    const authHeaders = {};
+    if (sameOrigin && PLATFORM === "legacy" && kind !== "media") {
+      const token = sessionStorage.getItem("jy-application-resourcemanage-ui_STORAGE_KEY_JWT_TOKEN") || "";
+      if (token) authHeaders.token = token;
+    }
     const reqInit = {
-      credentials: "include",
-      mode: "same-origin",
+      credentials: sameOrigin ? "include" : "omit",
+      mode: sameOrigin ? "same-origin" : "cors",
       referrer: location.href,
       referrerPolicy: "strict-origin-when-cross-origin",
       ...rest,
       signal,
-      headers: buildRequestHeaders(kind, extraHeaders),
+      headers: buildRequestHeaders(kind, { ...authHeaders, ...extraHeaders }),
     };
     let lastRes = null;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -164,6 +220,18 @@
     const msTotal = Math.max(0, Math.round((Number(ticks) || 0) / 1e4));
     const secTotal = Math.floor(msTotal / 1000);
     return `${pad2(Math.floor(secTotal / 3600))}:${pad2(Math.floor((secTotal % 3600) / 60))}:${pad2(secTotal % 60)},${String(msTotal % 1000).padStart(3, "0")}`;
+  }
+
+  function fmtVttTime(ticks) {
+    return fmtSrtTime(ticks).replace(",", ".");
+  }
+
+  function buildVttFromSegments(segments) {
+    if (!segments?.length) return "";
+    const body = segments
+      .map((s) => `${fmtVttTime(s._in)} --> ${fmtVttTime(s._out)}\n${(s.text || "").trim()}`)
+      .join("\n\n");
+    return `WEBVTT\n\n${body}\n`;
   }
 
   function copyText(text) {
@@ -198,7 +266,7 @@
           name: filename,
           saveAs: false,
           headers: {
-            Referer: location.href,
+            Referer: safeReferer(absUrl),
             Origin: location.origin,
             Accept: "*/*",
             "Accept-Language": buildAcceptLanguage(),
@@ -291,11 +359,27 @@
     if (res.status !== 206 && res.status !== 200) throw new Error(`HTTP ${res.status}`);
     const m = (res.headers.get("content-range") || "").match(/\/(\d+)$/);
     const totalSize = m ? Number(m[1]) : Number(res.headers.get("content-length") || 0);
-    return { data: new Uint8Array(await res.arrayBuffer()), totalSize };
+    return { data: new Uint8Array(await res.arrayBuffer()), totalSize, hasContentRange: Boolean(m) };
+  }
+
+  async function fetchMediaSize(url, signal) {
+    try {
+      const res = await humanFetch(url, { method: "HEAD", signal }, "media");
+      if (!res.ok) return 0;
+      return Number(res.headers.get("content-length") || 0);
+    } catch (_) {
+      return 0;
+    }
   }
 
   async function fetchMp4Structure(url, signal) {
-    const { data: head, totalSize } = await fetchRangeBytes(url, 0, 65535, signal);
+    const first = await fetchRangeBytes(url, 0, 65535, signal);
+    const head = first.data;
+    let totalSize = first.totalSize;
+    if (!first.hasContentRange || totalSize <= head.length) {
+      const headSize = await fetchMediaSize(url, signal);
+      if (headSize > totalSize) totalSize = headSize;
+    }
     let pos = 0;
     let ftyp = null;
     let moov = null;
@@ -840,7 +924,198 @@
     return [...videos].sort((a, b) => rank(a) - rank(b));
   }
 
+  function getLegacyRouteQuery() {
+    const q = document.querySelector("#app")?.__vue_app__?.config?.globalProperties?.$route?.query || {};
+    let teclId = String(q.teclId || "");
+    if (!teclId) {
+      const entries = performance.getEntriesByType("resource");
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const name = entries[i].name || "";
+        const m = name.match(/\/teachingClass\/(\d+)\/lite|[?&]teclIds?=(\d+)/);
+        if (m) {
+          teclId = m[1] || m[2] || "";
+          break;
+        }
+      }
+    }
+    return {
+      teclId,
+      teclCode: String(q.teclCode || ""),
+      subjId: String(q.subjId || ""),
+    };
+  }
+
+  async function ensureLegacySessionVideos(session, force = false) {
+    if (PLATFORM !== "legacy" || !session?.courseId) return session?.videos || [];
+    const stale = Date.now() - (session._vodLoadedAt || 0) > 10 * 60 * 1000;
+    if (!force && session._vodLoadedAt && !stale && session.videos.length) return session.videos;
+
+    const json = await apiFetch(`${LEGACY_API}/course_vod_urls_new?courseId=${encodeURIComponent(session.courseId)}`);
+    const data = json?.data || {};
+    const voiceChannel = Number(data.voiceChannel) || 0;
+    const prevMap = new Map(session.videos.map((v) => [v.videoId, v]));
+    const rawViews = Array.isArray(data.courseVodViewList) ? data.courseVodViewList : [];
+
+    const videos = rawViews
+      .filter((vw) => vw && vw.url)
+      .map((vw) => {
+        const vid = String(vw.vodId || `${session.courseId}_${vw.viewNum}`);
+        const prev = prevMap.get(vid);
+        const viewNum = Number(vw.viewNum) || 0;
+        const isMain = voiceChannel > 0 && viewNum === voiceChannel;
+        return {
+          videoId: vid,
+          viewNum,
+          scheduleId: String(session.courseId),
+          videoName: LEGACY_VIEW_NAMES[viewNum] || `机位 ${viewNum}`,
+          seat: LEGACY_VIEW_NAMES[viewNum] || `机位 ${viewNum}`,
+          fileSize: prev?.fileSize || "",
+          url: vw.url,
+          audioFormat: prev?.audioFormat || "",
+          subtype: "av",
+          asrStatus: isMain ? "2" : "",
+          metaChecked: voiceChannel > 0,
+          audioStatus: prev?.audioProbe ? prev.audioStatus : isMain ? "main" : voiceChannel > 0 ? "likely_silent" : "unknown",
+          audioProbe: prev?.audioProbe || null,
+        };
+      });
+
+    await Promise.all(
+      videos.map(async (v) => {
+        if (!v.fileSize) {
+          const bytes = await fetchMediaSize(v.url);
+          if (bytes > 0) v.fileSize = formatBytes(bytes);
+        }
+      })
+    );
+
+    videos.sort((a, b) => {
+      const ord = (x) =>
+        x.audioStatus === "main" || x.audioStatus === "verified_ok" ? 0 : x.viewNum === 1 ? 1 : x.viewNum === 5 ? 2 : 3;
+      return ord(a) - ord(b);
+    });
+
+    session.videos = videos;
+    session._vodLoadedAt = Date.now();
+    return videos;
+  }
+
+  async function ensureSessionsVideos(sessions, onProgress) {
+    if (PLATFORM !== "legacy") return;
+    for (let i = 0; i < sessions.length; i++) {
+      if (state.cancelled) break;
+      const s = sessions[i];
+      const stale = Date.now() - (s._vodLoadedAt || 0) > 10 * 60 * 1000;
+      if (!s._vodLoadedAt || stale || !s.videos.length) {
+        onProgress?.(`读取第${s.week}周直链 ${i + 1}/${sessions.length}`, ((i + 0.5) / sessions.length) * 100);
+        try {
+          await ensureLegacySessionVideos(s, true);
+        } catch (_) {}
+        if (i < sessions.length - 1 && !state.cancelled) await humanPause(220, 460);
+      }
+    }
+  }
+
+  function collectMindmapLeaves(nodes, out = []) {
+    for (const node of nodes || []) {
+      const label = (node?.label || "").trim();
+      const range = Array.isArray(node?.timeRanges) ? node.timeRanges[0] : null;
+      if (Array.isArray(node?.children) && node.children.length) {
+        collectMindmapLeaves(node.children, out);
+      } else if (label) {
+        out.push({
+          title: label,
+          inPoint: Math.max(0, Number(range?.start || 0)) * 1e7,
+          outPoint: Math.max(0, Number(range?.end || range?.start || 0)) * 1e7,
+        });
+      }
+    }
+    return out;
+  }
+
+  function mapLegacySummaryToChapters(sumData) {
+    const summaryObj = sumData?.summary || {};
+    const description = (summaryObj.fullOverview || "").trim();
+    const keywords = Array.isArray(summaryObj.keyPoints) ? summaryObj.keyPoints.filter(Boolean) : [];
+    const mindNodes = sumData?.mindmap?.nodes || [];
+    const leaves = collectMindmapLeaves(mindNodes);
+    const skims = Array.isArray(summaryObj.documentSkims) ? summaryObj.documentSkims : [];
+    let chapters = [];
+
+    if (skims.length) {
+      chapters = skims.map((sk) => {
+        const range = Array.isArray(sk.timeRanges) ? sk.timeRanges[0] : null;
+        const startTicks = Math.max(0, Number(range?.start || 0)) * 1e7;
+        const endTicks = Math.max(startTicks, Number(range?.end || range?.start || 0)) * 1e7;
+        const kps = leaves.filter((lf) => lf.inPoint >= startTicks && lf.inPoint <= endTicks).slice(0, 8);
+        return {
+          chapterTitle: (sk.overview || "").trim() || "本段内容",
+          chapterContent: (sk.content || "").trim(),
+          inPoint: startTicks,
+          outPoint: endTicks,
+          knowledgePoints: kps,
+        };
+      });
+    } else if (mindNodes.length) {
+      const topChildren = mindNodes[0]?.children || mindNodes;
+      chapters = topChildren
+        .filter((n) => (n?.label || "").trim())
+        .map((n) => {
+          const range = Array.isArray(n.timeRanges) ? n.timeRanges[0] : null;
+          const startTicks = Math.max(0, Number(range?.start || 0)) * 1e7;
+          const endTicks = Math.max(startTicks, Number(range?.end || range?.start || 0)) * 1e7;
+          return {
+            chapterTitle: n.label.trim(),
+            chapterContent: "",
+            inPoint: startTicks,
+            outPoint: endTicks,
+            knowledgePoints: collectMindmapLeaves(n.children || []).slice(0, 10),
+          };
+        });
+    }
+
+    return { chapters, description, keywords };
+  }
+
+  async function fetchLegacyTranscriptData(session) {
+    if (session._transcriptCache) return session._transcriptCache;
+    const cid = encodeURIComponent(session.courseId);
+    const [trRes, sumRes] = await Promise.allSettled([
+      apiFetch(`${LEGACY_API}/course/ai/translate/${cid}?useOriginal=true`),
+      apiFetch(`${LEGACY_API}/course/ai/textSummary/${cid}`),
+    ]);
+
+    let segments = [];
+    if (trRes.status === "fulfilled" && trRes.value?.data) {
+      const d = trRes.value.data;
+      const rawList =
+        Array.isArray(d.beforeAssemblyList) && d.beforeAssemblyList.length
+          ? d.beforeAssemblyList
+          : Array.isArray(d.afterAssemblyList)
+            ? d.afterAssemblyList
+            : [];
+      segments = rawList
+        .filter((m) => (m?.res || "").trim())
+        .map((m) => ({
+          _in: Math.max(0, Number(m.bg) || 0) * 1e4,
+          _out: Math.max(Number(m.bg) || 0, Number(m.ed) || Number(m.bg) || 0) * 1e4,
+          text: String(m.res || "").trim(),
+        }))
+        .sort((a, b) => a._in - b._in);
+    }
+
+    const vtt = buildVttFromSegments(segments);
+    const { chapters, description, keywords } =
+      sumRes.status === "fulfilled" && sumRes.value?.data
+        ? mapLegacySummaryToChapters(sumRes.value.data)
+        : { chapters: [], description: "", keywords: [] };
+
+    session._transcriptCache = { chosenVideo: session.videos[0] || null, segments, vtt, chapters, description, keywords };
+    return session._transcriptCache;
+  }
+
   async function fetchSessionTranscriptData(session) {
+    if (PLATFORM === "legacy") return fetchLegacyTranscriptData(session);
     if (session._transcriptCache) return session._transcriptCache;
     const ordered = sortVideosForAsr(session.videos);
 
@@ -957,7 +1232,7 @@
       `- **课程名称**：${courseMeta.courseName}`,
       `- **授课教师**：${courseMeta.teachers || "未知"}`,
       `- **上课时间**：${courseMeta.schoolYear} ${courseMeta.semester} 第${session.week}周 ${session.weekDate} ${session.weekDay} 第${session.section}节`,
-      `- **上课地点**：${courseMeta.location || "未知"}`,
+      `- **上课地点**：${session.location || courseMeta.location || "未知"}`,
     ];
     if (contentMode !== "summary") {
       lines.push(`- **视频时长**：${endTs}`, `- **转写统计**：共 ${tData.segments.length} 句，约 ${totalChars.toLocaleString()} 字`);
@@ -1079,6 +1354,7 @@
     error: "",
     courseMeta: null,
     sessions: [],
+    lastPlayCourId: "",
     scope: "current",
     selectedKeys: new Set(),
     category: "doc",
@@ -1098,6 +1374,28 @@
   function getCurrentSession() {
     if (!state.sessions.length) return null;
     const activeSrcs = [...document.querySelectorAll("video")].map((v) => v.currentSrc || v.src || "").filter(Boolean);
+    if (PLATFORM === "legacy") {
+      for (const src of activeSrcs) {
+        const m = src.match(/CloudIPC-(\d+)-/);
+        if (m) {
+          const hit = state.sessions.find((s) => s.courseId === m[1]);
+          if (hit) return hit;
+        }
+        const byUrl = state.sessions.find((s) => s.videos.some((v) => v.url && src.split("?")[0] === v.url.split("?")[0]));
+        if (byUrl) return byUrl;
+      }
+      const selText = (document.querySelector(".list-item.selected")?.innerText || "").replace(/\s+/g, " ");
+      const dtMatch = selText.match(/(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})/);
+      if (dtMatch) {
+        const hit = state.sessions.find((s) => (s.courBeginTime || "").startsWith(dtMatch[1]));
+        if (hit) return hit;
+      }
+      if (state.lastPlayCourId) {
+        const hit = state.sessions.find((s) => s.courseId === state.lastPlayCourId);
+        if (hit) return hit;
+      }
+      return state.sessions[0];
+    }
     if (activeSrcs.length) {
       const byVideo = state.sessions.find((s) => s.videos.some((v) => activeSrcs.some((src) => src.includes(v.videoId))));
       if (byVideo) return byVideo;
@@ -1128,10 +1426,90 @@
     return valid.find((v) => v.seat === seatChoice) || valid.find((v) => v.seat.includes(seatChoice.replace("画面", ""))) || valid[0];
   }
 
+  async function loadLegacyCourseData() {
+    const q = getLegacyRouteQuery();
+    if (!q.teclId) throw new Error("未识别到当前课程 ID，请等待页面加载完成后重试");
+
+    const [teclRes, listRes, lastPlayRes] = await Promise.all([
+      apiFetch(`${LEGACY_API}/teachingClass/${encodeURIComponent(q.teclId)}/lite`),
+      apiFetch(
+        `${LEGACY_API}/subject_vod_list_new?page.pageIndex=1&page.pageSize=1000&teclIds=${encodeURIComponent(q.teclId)}&page.orders%5B0%5D.asc=false&page.orders%5B0%5D.field=courBeginTime&schoolOpenStatusFlag=false`
+      ),
+      apiFetch(`${LEGACY_API}/source/vod/lastPlayInfoByTeclId?teclId=${encodeURIComponent(q.teclId)}`).catch(() => null),
+    ]);
+
+    const tecl = teclRes?.data || {};
+    const records = (listRes?.data?.records || [])
+      .filter((r) => r && r.id && r.vodEnable !== 0 && r.courVodOpen !== 0)
+      .sort((a, b) => String(a.courBeginTime || "").localeCompare(String(b.courBeginTime || "")));
+
+    const firstRec = records[0] || {};
+    const termStr = tecl.acteName || "";
+    const termMatch = termStr.match(/(\d{4}-\d{4})[^\d]*第?(\d)学期/);
+    const schoolYear = termMatch ? termMatch[1] : firstRec.acyeBeginYear ? `${firstRec.acyeBeginYear}-${firstRec.acyeEndYear}` : "";
+    const semester = termMatch ? `第${termMatch[2]}学期` : termStr || "";
+    const teachers =
+      (tecl.teacherList || []).map((t) => t.userName).filter(Boolean).join("、") ||
+      (firstRec.teacNames || []).filter(Boolean).join("、");
+
+    state.courseMeta = {
+      courseName: tecl.subjName || tecl.teclName || firstRec.subjName || "课程回放",
+      schoolYear,
+      semester,
+      teachers,
+      location: firstRec.clroName || "",
+    };
+    state.lastPlayCourId = lastPlayRes?.data?.courId ? String(lastPlayRes.data.courId) : "";
+
+    state.sessions = records.map((r) => ({
+      key: String(r.id),
+      courseId: String(r.id),
+      week: String(r.weekNumber ?? r.weekNo ?? ""),
+      weekDay: WEEKDAY_NAMES[Number(r.week)] || "",
+      weekDate: String(r.courBeginTime || "").slice(0, 10),
+      courBeginTime: String(r.courBeginTime || ""),
+      section: String(r.letiNumber || ""),
+      location: r.clroName || "",
+      videos: [],
+      _vodLoadedAt: 0,
+      _transcriptCache: null,
+    }));
+    state.selectedKeys = new Set(state.sessions.map((s) => s.key));
+
+    const cur = getCurrentSession();
+    if (cur) {
+      await ensureLegacySessionVideos(cur, true);
+      if (cur.videos[0]) state.selectedSeat = cur.videos[0].seat;
+    }
+    state.loaded = true;
+  }
+
   async function ensureCourseData(force = false) {
-    const params = parsePageParams();
-    const key = `${params.courseId}|${params.id}|${params.schoolYear}|${params.semester}`;
-    if (!force && state.loaded && state.courseKey === key) return;
+    const key =
+      PLATFORM === "legacy"
+        ? `legacy|${getLegacyRouteQuery().teclId}`
+        : (() => {
+            const params = parsePageParams();
+            return `new|${params.courseId}|${params.id}|${params.schoolYear}|${params.semester}`;
+          })();
+    if (!force && state.loaded && state.courseKey === key) {
+      if (PLATFORM === "legacy") {
+        const cur = getCurrentSession();
+        if (cur && (!cur._vodLoadedAt || Date.now() - cur._vodLoadedAt > 10 * 60 * 1000)) {
+          state.loading = true;
+          render();
+          try {
+            await ensureLegacySessionVideos(cur, true);
+            if (cur.videos.length && !cur.videos.some((v) => v.seat === state.selectedSeat) && state.selectedSeat !== "auto") {
+              state.selectedSeat = cur.videos[0].seat;
+            }
+          } catch (_) {}
+          state.loading = false;
+          render();
+        }
+      }
+      return;
+    }
 
     state.loading = true;
     state.error = "";
@@ -1139,6 +1517,11 @@
     render();
 
     try {
+      if (PLATFORM === "legacy") {
+        await loadLegacyCourseData();
+        return;
+      }
+      const params = parsePageParams();
       const data = await fetchCourseCatalog(params);
       const pos = data.coursePositionList?.[0];
       state.courseMeta = {
@@ -1555,23 +1938,12 @@
     if (state.mediaKind === "audio") {
       if (targets.length === 1) {
         const s = targets[0];
+        if (PLATFORM === "legacy") await ensureLegacySessionVideos(s);
         const main = getMainAudioVideo(s);
         if (!main) return showToast("该课次无有效音频流");
         await downloadPureAudioSingle(main.url, `${courseClean}_${sessionBaseName(s)}.m4a`);
         return;
       }
-
-      const jobs = [];
-      let skipped = 0;
-      for (const s of targets) {
-        const main = getMainAudioVideo(s);
-        if (!main || main.audioStatus === "none" || main.audioStatus === "verified_silent") {
-          skipped++;
-          continue;
-        }
-        jobs.push({ url: main.url, filename: `${courseClean}_${sessionBaseName(s)}.m4a`, week: s.week });
-      }
-      if (!jobs.length) return showToast("所选课次均无有效音频流");
 
       state.busy = true;
       state.cancelled = false;
@@ -1580,6 +1952,20 @@
 
       let doneCount = 0;
       try {
+        await ensureSessionsVideos(targets, (txt, pct) => setProgress(txt, pct * 0.15));
+        if (state.cancelled) return showToast("已取消提取");
+        const jobs = [];
+        let skipped = 0;
+        for (const s of targets) {
+          const main = getMainAudioVideo(s);
+          if (!main || main.audioStatus === "none" || main.audioStatus === "verified_silent") {
+            skipped++;
+            continue;
+          }
+          jobs.push({ url: main.url, filename: `${courseClean}_${sessionBaseName(s)}.m4a`, week: s.week });
+        }
+        if (!jobs.length) return showToast("所选课次均无有效音频流");
+
         for (let i = 0; i < jobs.length; i++) {
           if (state.cancelled) break;
           const job = jobs[i];
@@ -1613,6 +1999,7 @@
 
     if (targets.length === 1) {
       const s = targets[0];
+      if (PLATFORM === "legacy") await ensureLegacySessionVideos(s);
       const v = resolveSessionVideo(s, state.selectedSeat);
       if (!v) return showToast("未找到视频直链");
       const base = `${courseClean}_${sessionBaseName(s)}_${sanitizeName(v.seat)}`;
@@ -1627,20 +2014,21 @@
       return;
     }
 
-    const queue = [];
-    for (const s of targets) {
-      const v = resolveSessionVideo(s, state.selectedSeat);
-      if (v) queue.push({ url: v.url, filename: `${courseClean}_${sessionBaseName(s)}_${sanitizeName(v.seat)}.mp4`, label: `第${s.week}周` });
-    }
-    if (!queue.length) return showToast("未找到视频直链");
-
     state.busy = true;
     state.cancelled = false;
     render();
     try {
+      await ensureSessionsVideos(targets, (txt, pct) => setProgress(txt, pct * 0.4));
+      if (state.cancelled) return showToast("已停止下载");
+      const queue = [];
+      for (const s of targets) {
+        const v = resolveSessionVideo(s, state.selectedSeat);
+        if (v) queue.push({ url: v.url, filename: `${courseClean}_${sessionBaseName(s)}_${sanitizeName(v.seat)}.mp4`, label: `第${s.week}周` });
+      }
+      if (!queue.length) return showToast("未找到视频直链");
       for (let i = 0; i < queue.length; i++) {
         if (state.cancelled) break;
-        setProgress(`下载 ${i + 1}/${queue.length} ${queue[i].label}`, ((i + 1) / queue.length) * 100);
+        setProgress(`下载 ${i + 1}/${queue.length} ${queue[i].label}`, 40 + ((i + 1) / queue.length) * 60);
         triggerDirectDownload(queue[i].url, queue[i].filename);
         if (i < queue.length - 1) await humanPause(1200, 2100);
       }
@@ -1652,12 +2040,26 @@
     }
   }
 
-  function exportAria2List() {
+  async function exportAria2List() {
+    if (state.busy) return;
     const targets = getTargetSessions();
+    if (!targets.length) return showToast("请先勾选课次");
+    if (PLATFORM === "legacy") {
+      state.busy = true;
+      state.cancelled = false;
+      render();
+      try {
+        await ensureSessionsVideos(targets, (txt, pct) => setProgress(txt, pct));
+      } finally {
+        state.busy = false;
+        setProgress("", 0);
+        render();
+      }
+      if (state.cancelled) return showToast("已取消导出");
+    }
     const courseClean = sanitizeName(state.courseMeta.courseName);
     const ua = navigator.userAgent;
     const lang = buildAcceptLanguage();
-    const ref = location.href;
     const orig = location.origin;
     const lines = [];
     for (const s of targets) {
@@ -1666,25 +2068,40 @@
         lines.push(
           v.url,
           `  out=${courseClean}_${sessionBaseName(s)}_${sanitizeName(v.seat)}.mp4`,
-          `  referer=${ref}`,
+          `  referer=${safeReferer(v.url)}`,
           `  user-agent=${ua}`,
           `  header=Origin: ${orig}`,
           `  header=Accept: */*`,
           `  header=Accept-Language: ${lang}`,
           `  header=Sec-Fetch-Dest: video`,
           `  header=Sec-Fetch-Mode: no-cors`,
-          `  header=Sec-Fetch-Site: same-origin`,
+          `  header=Sec-Fetch-Site: ${secFetchSite(v.url)}`,
           ""
         );
       }
     }
-    if (!lines.length) return showToast("请先勾选课次");
+    if (!lines.length) return showToast("未找到视频直链");
     saveText(lines.join("\n"), `${courseClean}_aria2.txt`);
-    showToast("已导出 aria2 清单");
+    showToast(PLATFORM === "legacy" ? "已导出 aria2 清单（签名直链请尽快下载）" : "已导出 aria2 清单");
   }
 
-  function exportAudioScript(platform) {
+  async function exportAudioScript(platform) {
+    if (state.busy) return;
     const targets = getTargetSessions();
+    if (!targets.length) return showToast("请先勾选课次");
+    if (PLATFORM === "legacy") {
+      state.busy = true;
+      state.cancelled = false;
+      render();
+      try {
+        await ensureSessionsVideos(targets, (txt, pct) => setProgress(txt, pct));
+      } finally {
+        state.busy = false;
+        setProgress("", 0);
+        render();
+      }
+      if (state.cancelled) return showToast("已取消导出");
+    }
     const courseClean = sanitizeName(state.courseMeta.courseName);
     const items = [];
     for (const s of targets) {
@@ -1696,9 +2113,10 @@
 
     const ua = navigator.userAgent;
     const lang = buildAcceptLanguage();
-    const ref = location.href;
+    const ref = safeReferer(items[0].url);
     const orig = location.origin;
     const shEsc = (s) => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const fetchSite = secFetchSite(items[0].url);
     const ffShHeaders = [
       `Referer: ${shEsc(ref)}`,
       `Origin: ${shEsc(orig)}`,
@@ -1706,7 +2124,7 @@
       `Accept-Language: ${shEsc(lang)}`,
       "Sec-Fetch-Dest: video",
       "Sec-Fetch-Mode: no-cors",
-      "Sec-Fetch-Site: same-origin",
+      `Sec-Fetch-Site: ${fetchSite}`,
       "",
     ].join("\\r\\n");
 
@@ -1730,13 +2148,13 @@
         `${courseClean}_提取纯音频.sh`,
         "application/x-sh;charset=utf-8"
       );
-      showToast("已导出 .sh 脚本");
+      showToast(PLATFORM === "legacy" ? "已导出 .sh 脚本（签名直链请尽快执行）" : "已导出 .sh 脚本");
     } else {
       const batEsc = (s) => String(s).replace(/%/g, "%%").replace(/"/g, '""');
       const cmds = [];
       items.forEach((it, idx) => {
         cmds.push(
-          `ffmpeg -y -user_agent "${batEsc(ua)}" -referer "${batEsc(ref)}" -headers "Origin: ${batEsc(orig)}!CRLF!Accept: */*!CRLF!Accept-Language: ${batEsc(lang)}!CRLF!Sec-Fetch-Dest: video!CRLF!Sec-Fetch-Mode: no-cors!CRLF!Sec-Fetch-Site: same-origin!CRLF!" -i "${batEsc(it.url)}" -vn -c:a copy "${batEsc(it.out)}"`
+          `ffmpeg -y -user_agent "${batEsc(ua)}" -referer "${batEsc(ref)}" -headers "Origin: ${batEsc(orig)}!CRLF!Accept: */*!CRLF!Accept-Language: ${batEsc(lang)}!CRLF!Sec-Fetch-Dest: video!CRLF!Sec-Fetch-Mode: no-cors!CRLF!Sec-Fetch-Site: ${fetchSite}!CRLF!" -i "${batEsc(it.url)}" -vn -c:a copy "${batEsc(it.out)}"`
         );
         if (idx < items.length - 1) cmds.push("timeout /t 2 /nobreak >nul");
       });
@@ -1758,7 +2176,7 @@
         ].join("\r\n"),
         `${courseClean}_提取纯音频.bat`
       );
-      showToast("已导出 .bat 脚本");
+      showToast(PLATFORM === "legacy" ? "已导出 .bat 脚本（签名直链请尽快执行）" : "已导出 .bat 脚本");
     }
   }
 
@@ -2626,7 +3044,10 @@
       }
     }
 
+    const prevPickerScroll = bodyEl.querySelector(".se-picker-list")?.scrollTop || 0;
     bodyEl.innerHTML = `${scopePanelHtml}${tabsHtml}${contentHtml}`;
+    const newPickerList = bodyEl.querySelector(".se-picker-list");
+    if (newPickerList && prevPickerScroll) newPickerList.scrollTop = prevPickerScroll;
 
     footEl.innerHTML = `
       <div id="sufe-exp-progress" hidden>
@@ -2727,18 +3148,28 @@
   function mountTriggerButton() {
     injectStyles();
     const existing = document.getElementById(IDS.btn);
-    const feedbackBar = document.querySelector(".classroom_feedback");
+    if (!isSupportedRoute()) {
+      existing?.remove();
+      const dialog = document.getElementById(IDS.dialog);
+      if (dialog?.open) dialog.close();
+      return;
+    }
+
+    const mountTarget =
+      PLATFORM === "legacy"
+        ? document.querySelector("header .header-right")
+        : document.querySelector(".classroom_feedback");
     const iconSvg = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/></svg>`;
 
-    if (feedbackBar) {
-      if (existing && existing.parentElement === feedbackBar) return;
+    if (mountTarget) {
+      if (existing && existing.parentElement === mountTarget) return;
       existing?.remove();
       const btn = document.createElement("button");
       btn.id = IDS.btn;
       btn.type = "button";
       btn.innerHTML = `${iconSvg}<span>导出</span>`;
       btn.addEventListener("click", openModal);
-      feedbackBar.appendChild(btn);
+      mountTarget.appendChild(btn);
       return;
     }
 
@@ -2755,7 +3186,10 @@
 
   mountTriggerButton();
   new MutationObserver(mountTriggerButton).observe(document.body, { childList: true, subtree: true });
-  window.addEventListener("popstate", () => {
-    if (document.getElementById(IDS.dialog)?.open) render();
-  });
+  const onRouteChange = () => {
+    mountTriggerButton();
+    if (document.getElementById(IDS.dialog)?.open) ensureCourseData();
+  };
+  window.addEventListener("popstate", onRouteChange);
+  window.addEventListener("hashchange", onRouteChange);
 })();
